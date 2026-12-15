@@ -193,10 +193,11 @@ func (t *trayCallbacks) OnOpenConsole() {
 	openBrowser(consoleURL())
 }
 
-// IsDHCPRunning 语言重构: 替代原 GetStatusText,由托盘自行生成本地化文本
-// 禁止通过比较中文字符串判断状态
-func (t *trayCallbacks) IsDHCPRunning() bool {
-	return app != nil && app.IsDHCPRunning()
+func (t *trayCallbacks) RunningInstanceCount() int {
+	if app == nil {
+		return 0
+	}
+	return app.RunningInstanceCount()
 }
 
 // OnExit 用户请求退出（含确认）
@@ -237,12 +238,11 @@ func (t *trayCallbacks) OnForceExit() {
 func doCleanup() {
 	exitOnce.Do(func() {
 		if app != nil {
-			// V8: 先清除状态变化回调
+			// 拒绝新的写操作后清除托盘回调。
+			app.SetClosing()
 			app.ClearOnStatusChange()
 			// 语言新增: 同步清除语言变化回调
 			app.ClearOnLanguageChange()
-			// 禁止新的 Web API 操作
-			app.SetClosing()
 			// V8: 停止 DHCP→关闭 HTTP（不关闭日志）
 			app.CloseServices()
 		}
@@ -310,7 +310,6 @@ func main() {
 		inst.Release()
 		os.Exit(1)
 	}
-	app.PostInit()
 	app.SetIsAdmin(isAdmin()) // V10新增: 注入真实管理员权限状态,前端底部栏禁止伪造
 
 	// 5. 启动 HTTP 服务器

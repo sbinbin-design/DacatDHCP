@@ -50,8 +50,12 @@ func (a *AppServer) handleReservations(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		a.mu.RLock()
-		leases := a.config.StaticLeases
-		a.mu.RUnlock()
+		defer a.mu.RUnlock()
+		c, _ := a.instance(w, r)
+		if c == nil {
+			return
+		}
+		leases := c.StaticLeases
 		if leases == nil {
 			leases = []StaticLeaseConfig{}
 		}
@@ -61,13 +65,16 @@ func (a *AppServer) handleReservations(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 
-		// 运行时禁止修改固定映射（与配置一致,停止后才能修改）
-		if a.dhcpSrv.IsRunning() {
-			writeError(w, http.StatusBadRequest, errCodeServiceRunning, "服务运行中，无法修改配置")
-			return
-		}
 		if a.closing {
 			writeError(w, http.StatusServiceUnavailable, errCodeServiceClosing, "服务正在关闭")
+			return
+		}
+		c, s := a.instance(w, r)
+		if c == nil {
+			return
+		}
+		if s.IsRunning() {
+			writeError(w, http.StatusBadRequest, errCodeServiceRunning, "服务运行中，无法修改配置")
 			return
 		}
 
@@ -87,27 +94,27 @@ func (a *AppServer) handleReservations(w http.ResponseWriter, r *http.Request) {
 		var adapterIP net.IP
 		var subnetMask net.IPMask
 		var gatewayStr string
-		if a.config.AdapterName != "" {
+		if c.AdapterName != "" {
 			if a.testFindAdapterFunc != nil {
-				adapterIP, subnetMask, _ = a.testFindAdapterFunc(a.config.AdapterName)
+				adapterIP, subnetMask, _ = a.testFindAdapterFunc(c.AdapterName)
 			} else {
-				adapterIP, subnetMask, _ = findAdapterIP(a.config.AdapterName)
+				adapterIP, subnetMask, _ = findAdapterIP(c.AdapterName)
 			}
 		}
-		gatewayStr = strings.TrimSpace(a.config.Gateway)
+		gatewayStr = strings.TrimSpace(c.Gateway)
 
 		// 构建新列表并校验
-		newList, code, err := processReservations(req.Reservations, a.config.StaticLeases, adapterIP, subnetMask, gatewayStr)
+		newList, code, err := processReservations(req.Reservations, c.StaticLeases, adapterIP, subnetMask, gatewayStr)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, code, err.Error())
 			return
 		}
 
 		// 保存到配置
-		oldLeases := a.config.StaticLeases
-		a.config.StaticLeases = newList
+		oldLeases := c.StaticLeases
+		c.StaticLeases = newList
 		if err := a.saveConfig(); err != nil {
-			a.config.StaticLeases = oldLeases
+			c.StaticLeases = oldLeases
 			writeError(w, http.StatusInternalServerError, errCodeConfigSaveFailed, err.Error())
 			return
 		}

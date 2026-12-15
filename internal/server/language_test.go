@@ -130,11 +130,11 @@ func TestLanguage_ConfigMigration(t *testing.T) {
 		t.Errorf("旧配置迁移后语言应为 zh-CN 或 en-US, 实际 %q", cfgLang)
 	}
 	// 其他字段应保持原值
-	if app.config.AdapterName != "Eth" {
-		t.Errorf("AdapterName 应为 Eth, 实际 %q", app.config.AdapterName)
+	if app.config.Instances[0].AdapterName != "Eth" {
+		t.Errorf("AdapterName 应为 Eth, 实际 %q", app.config.Instances[0].AdapterName)
 	}
-	if app.config.PoolStart != "192.168.1.100" {
-		t.Errorf("PoolStart 应为 192.168.1.100, 实际 %q", app.config.PoolStart)
+	if app.config.Instances[0].PoolStart != "192.168.1.100" {
+		t.Errorf("PoolStart 应为 192.168.1.100, 实际 %q", app.config.Instances[0].PoolStart)
 	}
 }
 
@@ -185,7 +185,7 @@ func TestLanguage_PutZhCNSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var persisted Config
+	var persisted diskConfig
 	if err := json.Unmarshal(data, &persisted); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
@@ -487,7 +487,7 @@ func TestLanguage_SwitchDuringDHCPRunning(t *testing.T) {
 
 	app := newTestAppServer(t)
 	// 注入 mock 连接创建函数(已在 newTestAppServer 中完成),启动 DHCP
-	err := app.dhcpSrv.Start("TestAdapter",
+	err := app.servers[defaultInstanceID].Start("TestAdapter",
 		net.ParseIP("192.168.1.1"),
 		net.IPv4Mask(255, 255, 255, 0),
 		net.ParseIP("192.168.1.100"),

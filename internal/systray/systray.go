@@ -296,9 +296,7 @@ type Callbacks interface {
 	OnOpenConsole()
 	OnExit()
 	OnForceExit()
-	// 语言重构: 由调用方提供布尔状态,托盘自行生成本地化文本
-	// 替代原 GetStatusText() string,禁止通过比较中文字符串判断状态
-	IsDHCPRunning() bool
+	RunningInstanceCount() int
 }
 
 // ============================================================
@@ -589,7 +587,24 @@ func (t *Tray) setTooltipText(text string) {
 	for i := range t.iconData.SzTip {
 		t.iconData.SzTip[i] = 0
 	}
-	copy(t.iconData.SzTip[:], syscall.StringToUTF16(text))
+	copy(t.iconData.SzTip[:len(t.iconData.SzTip)-1], syscall.StringToUTF16(text))
+}
+
+func (t *Tray) statusText() string {
+	if t.closing.Load() {
+		return i18n.T("tray.exiting")
+	}
+	count := 0
+	if t.callbacks != nil {
+		count = t.callbacks.RunningInstanceCount()
+	}
+	if count == 0 {
+		return i18n.T("tray.instances_stopped")
+	}
+	if count == 1 {
+		return i18n.Tf("tray.instance_running", count)
+	}
+	return i18n.Tf("tray.instances_running", count)
 }
 
 func (t *Tray) removeTrayIcon() {
@@ -608,17 +623,7 @@ func (t *Tray) updateTrayTooltip() {
 		return
 	}
 
-	// 语言重构: 使用 i18n.T 获取本地化文案,禁止硬编码中文
-	// 右键菜单每次打开时也会读取当前语言,无需重启程序即可同步切换
-	var statusKey string
-	if t.closing.Load() {
-		statusKey = "tray.tooltip_exiting"
-	} else if t.callbacks != nil && t.callbacks.IsDHCPRunning() {
-		statusKey = "tray.tooltip_running"
-	} else {
-		statusKey = "tray.tooltip_stopped"
-	}
-	statusText := i18n.T(statusKey)
+	statusText := t.statusText()
 	// 版本号读取 internal/version 唯一源，禁止硬编码
 	tooltip := trayTitle() + " - " + statusText
 
@@ -639,15 +644,7 @@ func (t *Tray) showContextMenu() {
 
 	// 语言重构: 右键菜单每次打开时读取当前 i18n 语言,无需重启即可同步切换
 	// 状态菜单项根据 DHCP 运行状态选择文案,灰色只读
-	var statusKey string
-	if t.closing.Load() {
-		statusKey = "tray.exiting"
-	} else if t.callbacks != nil && t.callbacks.IsDHCPRunning() {
-		statusKey = "tray.dhcp_running"
-	} else {
-		statusKey = "tray.dhcp_stopped"
-	}
-	statusText := i18n.T(statusKey)
+	statusText := t.statusText()
 	statusTextPtr, _ := syscall.UTF16PtrFromString(statusText)
 	procAppendMenuW.Call(menu, MF_STRING|MF_GRAYED, menuStatus, uintptr(unsafe.Pointer(statusTextPtr)))
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)

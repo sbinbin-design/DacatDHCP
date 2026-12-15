@@ -559,7 +559,7 @@ func (s *LeaseStore) convertOfferToLease(offer *PendingOffer, mac net.HardwareAd
 // createLease 创建新租约并加入索引
 func (s *LeaseStore) createLease(ip net.IP, mac net.HardwareAddr, clientID []byte, hostname string) *Lease {
 	lease := &Lease{
-		IP:         ip,
+		IP:         append(net.IP(nil), ip...),
 		MAC:        mac,
 		ClientID:   clientID,
 		Hostname:   hostname,

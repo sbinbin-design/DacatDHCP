@@ -1,6 +1,8 @@
 package server
 
 import (
+	"DacatDHCP/internal/i18n"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +13,73 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestLegacyConfigMigration(t *testing.T) {
+	lang := i18n.GetLanguage()
+	defer i18n.SetLanguage(lang)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	legacy := []byte(`{"adapter_name":"Ethernet","pool_start":"192.168.1.100","pool_end":"192.168.1.200","lease_minutes":90,"web_port":9876,"language":"en-US","gateway":"192.168.1.1","dns_servers":["8.8.8.8"],"static_leases":[{"mac":"00:11:22:33:44:55","ip":"192.168.1.50","remark":"printer","enabled":false,"created_at":"2025-01-01T00:00:00Z","updated_at":"2025-02-01T00:00:00Z"}]}`)
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	app, err := NewAppServer(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := app.config.Instances[0]
+	if app.config.Version != 2 || app.config.WebPort != 9876 || app.config.Language != "en-US" ||
+		c.ID != defaultInstanceID || c.AdapterName != "Ethernet" || c.PoolStart != "192.168.1.100" ||
+		c.PoolEnd != "192.168.1.200" || c.LeaseMinutes != 90 || c.Gateway != "192.168.1.1" ||
+		len(c.DNSServers) != 1 || c.DNSServers[0] != "8.8.8.8" || len(c.StaticLeases) != 1 {
+		t.Fatalf("迁移配置不完整: %+v", app.config)
+	}
+	want := StaticLeaseConfig{MAC: "00:11:22:33:44:55", IP: "192.168.1.50", Remark: "printer",
+		Enabled: false, CreatedAt: "2025-01-01T00:00:00Z", UpdatedAt: "2025-02-01T00:00:00Z"}
+	if c.StaticLeases[0] != want {
+		t.Fatalf("固定映射迁移错误: %+v", c.StaticLeases[0])
+	}
+	app.Close()
+	migrated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err = NewAppServer(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if len(app.config.Instances) != 1 || app.config.Instances[0].StaticLeases[0] != want {
+		t.Fatalf("重复加载改变配置: %+v", app.config)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(after, migrated) {
+		t.Fatalf("重复加载改变文件: %v", err)
+	}
+	backup, err := os.ReadFile(path + ".v1.bak")
+	if err != nil || !bytes.Equal(backup, legacy) {
+		t.Fatalf("原始备份不一致: %v", err)
+	}
+}
+
+func TestInvalidConfigPreserved(t *testing.T) {
+	for _, content := range []string{`{"adapter_name":`, `null`, `{"config_version":99}`} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		app, err := NewAppServer(dir, nil)
+		if err == nil {
+			app.Close()
+			t.Fatalf("无效配置应加载失败: %s", content)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != content {
+			t.Fatalf("原文件被改变: %v", err)
+		}
+	}
+}
 
 // V16重构: 配置保存测试套件,覆盖安全替换成功/失败、PUT 失败恢复内存、
 // DHCP 启动成功但保存失败等关键路径。所有测试使用 t.TempDir 隔离。
@@ -24,7 +93,7 @@ import (
 func TestSaveConfig_SuccessAndReload(t *testing.T) {
 	app := newTestAppServer(t)
 
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName:  "Ethernet",
 		PoolStart:    "192.168.1.100",
 		PoolEnd:      "192.168.1.200",
@@ -32,7 +101,7 @@ func TestSaveConfig_SuccessAndReload(t *testing.T) {
 		WebPort:      8765,
 		Gateway:      "192.168.1.254",
 		DNSServers:   []string{"8.8.8.8", "8.8.4.4"},
-	}
+	})
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("saveConfig 失败: %v", err)
 	}
@@ -53,18 +122,18 @@ func TestSaveConfig_SuccessAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var loaded Config
+	var loaded diskConfig
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
-	if loaded.AdapterName != "Ethernet" {
-		t.Errorf("AdapterName 不一致: 期望 Ethernet, 实际 %s", loaded.AdapterName)
+	if loaded.Instances[0].AdapterName != "Ethernet" {
+		t.Errorf("AdapterName 不一致: 期望 Ethernet, 实际 %s", loaded.Instances[0].AdapterName)
 	}
-	if loaded.Gateway != "192.168.1.254" {
-		t.Errorf("Gateway 不一致: 期望 192.168.1.254, 实际 %s", loaded.Gateway)
+	if loaded.Instances[0].Gateway != "192.168.1.254" {
+		t.Errorf("Gateway 不一致: 期望 192.168.1.254, 实际 %s", loaded.Instances[0].Gateway)
 	}
-	if len(loaded.DNSServers) != 2 || loaded.DNSServers[0] != "8.8.8.8" || loaded.DNSServers[1] != "8.8.4.4" {
-		t.Errorf("DNSServers 不一致: 期望 [8.8.8.8, 8.8.4.4], 实际 %v", loaded.DNSServers)
+	if len(loaded.Instances[0].DNSServers) != 2 || loaded.Instances[0].DNSServers[0] != "8.8.8.8" || loaded.Instances[0].DNSServers[1] != "8.8.4.4" {
+		t.Errorf("DNSServers 不一致: 期望 [8.8.8.8, 8.8.4.4], 实际 %v", loaded.Instances[0].DNSServers)
 	}
 }
 
@@ -74,7 +143,7 @@ func TestSaveConfig_OverwriteExistingConfig(t *testing.T) {
 	app := newTestAppServer(t)
 
 	// 第一次保存: 写入初始配置
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName:  "FirstAdapter",
 		PoolStart:    "10.0.0.100",
 		PoolEnd:      "10.0.0.200",
@@ -82,13 +151,13 @@ func TestSaveConfig_OverwriteExistingConfig(t *testing.T) {
 		WebPort:      8765,
 		Gateway:      "10.0.0.1",
 		DNSServers:   []string{"1.1.1.1"},
-	}
+	})
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("第一次 saveConfig 失败: %v", err)
 	}
 
 	// 第二次保存: 覆盖为新配置
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName:  "SecondAdapter",
 		PoolStart:    "192.168.1.100",
 		PoolEnd:      "192.168.1.200",
@@ -96,7 +165,7 @@ func TestSaveConfig_OverwriteExistingConfig(t *testing.T) {
 		WebPort:      8765,
 		Gateway:      "192.168.1.254",
 		DNSServers:   []string{"8.8.8.8", "8.8.4.4"},
-	}
+	})
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("第二次 saveConfig 失败: %v", err)
 	}
@@ -107,21 +176,21 @@ func TestSaveConfig_OverwriteExistingConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var loaded Config
+	var loaded diskConfig
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
-	if loaded.AdapterName != "SecondAdapter" {
-		t.Errorf("AdapterName 应为 SecondAdapter, 实际 %s", loaded.AdapterName)
+	if loaded.Instances[0].AdapterName != "SecondAdapter" {
+		t.Errorf("AdapterName 应为 SecondAdapter, 实际 %s", loaded.Instances[0].AdapterName)
 	}
-	if loaded.PoolStart != "192.168.1.100" {
-		t.Errorf("PoolStart 应为 192.168.1.100, 实际 %s", loaded.PoolStart)
+	if loaded.Instances[0].PoolStart != "192.168.1.100" {
+		t.Errorf("PoolStart 应为 192.168.1.100, 实际 %s", loaded.Instances[0].PoolStart)
 	}
-	if loaded.Gateway != "192.168.1.254" {
-		t.Errorf("Gateway 应为 192.168.1.254, 实际 %s", loaded.Gateway)
+	if loaded.Instances[0].Gateway != "192.168.1.254" {
+		t.Errorf("Gateway 应为 192.168.1.254, 实际 %s", loaded.Instances[0].Gateway)
 	}
-	if len(loaded.DNSServers) != 2 {
-		t.Errorf("DNSServers 应有 2 个, 实际 %d", len(loaded.DNSServers))
+	if len(loaded.Instances[0].DNSServers) != 2 {
+		t.Errorf("DNSServers 应有 2 个, 实际 %d", len(loaded.Instances[0].DNSServers))
 	}
 
 	// 验证临时文件已清理
@@ -152,7 +221,7 @@ func TestSaveConfig_TempWriteFailurePreservesOriginal(t *testing.T) {
 		Gateway:      "10.0.0.1",
 		DNSServers:   []string{"1.1.1.1"},
 	}
-	app.config = originalConfig
+	app.setTestConfig(originalConfig)
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("首次 saveConfig 失败: %v", err)
 	}
@@ -170,7 +239,7 @@ func TestSaveConfig_TempWriteFailurePreservesOriginal(t *testing.T) {
 	}
 
 	// 尝试保存新配置,预期失败
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName:  "NewAdapter",
 		PoolStart:    "192.168.1.100",
 		PoolEnd:      "192.168.1.200",
@@ -178,7 +247,7 @@ func TestSaveConfig_TempWriteFailurePreservesOriginal(t *testing.T) {
 		WebPort:      8765,
 		Gateway:      "192.168.1.254",
 		DNSServers:   []string{"8.8.8.8"},
-	}
+	})
 	saveErr := app.saveConfig()
 	if saveErr == nil {
 		t.Fatal("注入 writer 失败钩子后 saveConfig 应返回错误")
@@ -228,7 +297,7 @@ func TestSaveConfig_SyncFailurePreservesOriginal(t *testing.T) {
 		Gateway:      "10.0.0.1",
 		DNSServers:   []string{"1.1.1.1"},
 	}
-	app.config = originalConfig
+	app.setTestConfig(originalConfig)
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("首次 saveConfig 失败: %v", err)
 	}
@@ -258,10 +327,10 @@ func TestSaveConfig_SyncFailurePreservesOriginal(t *testing.T) {
 	}
 
 	// 尝试保存新配置,预期失败
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName: "NewAdapter",
 		WebPort:     8765,
-	}
+	})
 	saveErr := app.saveConfig()
 	if saveErr == nil {
 		t.Fatal("Sync 失败钩子应返回错误")
@@ -309,7 +378,7 @@ func TestSaveConfig_CloseFailurePreservesOriginal(t *testing.T) {
 		Gateway:      "10.0.0.1",
 		DNSServers:   []string{"1.1.1.1"},
 	}
-	app.config = originalConfig
+	app.setTestConfig(originalConfig)
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("首次 saveConfig 失败: %v", err)
 	}
@@ -346,10 +415,10 @@ func TestSaveConfig_CloseFailurePreservesOriginal(t *testing.T) {
 	}
 
 	// 尝试保存新配置,预期失败
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName: "NewAdapter",
 		WebPort:     8765,
-	}
+	})
 	saveErr := app.saveConfig()
 	if saveErr == nil {
 		t.Fatal("Close 失败钩子应返回错误")
@@ -397,7 +466,7 @@ func TestSaveConfig_RenameFailurePreservesOriginal(t *testing.T) {
 		Gateway:      "10.0.0.1",
 		DNSServers:   []string{"1.1.1.1"},
 	}
-	app.config = originalConfig
+	app.setTestConfig(originalConfig)
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("首次 saveConfig 失败: %v", err)
 	}
@@ -414,10 +483,10 @@ func TestSaveConfig_RenameFailurePreservesOriginal(t *testing.T) {
 	}
 
 	// 尝试保存新配置,预期失败
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName: "NewAdapter",
 		WebPort:     8765,
-	}
+	})
 	saveErr := app.saveConfig()
 	if saveErr == nil {
 		t.Fatal("Rename 失败钩子应返回错误")
@@ -458,7 +527,7 @@ func TestHandleConfig_PutSaveFailureRestoresMemory(t *testing.T) {
 		Gateway:      "10.0.0.1",
 		DNSServers:   []string{"1.1.1.1"},
 	}
-	app.config = originalConfig
+	app.setTestConfig(originalConfig)
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("首次 saveConfig 失败: %v", err)
 	}
@@ -489,7 +558,7 @@ func TestHandleConfig_PutSaveFailureRestoresMemory(t *testing.T) {
 
 	// 验证内存配置已恢复为原始值(handleConfig 在 saveConfig 失败时应回滚 a.config)
 	app.mu.RLock()
-	memConfig := app.config
+	memConfig := app.config.Instances[0]
 	app.mu.RUnlock()
 	if memConfig.AdapterName != originalConfig.AdapterName {
 		t.Errorf("内存配置应恢复为 OriginalAdapter, 实际 %s", memConfig.AdapterName)
@@ -504,12 +573,12 @@ func TestHandleConfig_PutSaveFailureRestoresMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var loaded Config
+	var loaded diskConfig
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
-	if loaded.AdapterName != originalConfig.AdapterName {
-		t.Errorf("原配置文件应保持 OriginalAdapter, 实际 %s", loaded.AdapterName)
+	if loaded.Instances[0].AdapterName != originalConfig.AdapterName {
+		t.Errorf("原配置文件应保持 OriginalAdapter, 实际 %s", loaded.Instances[0].AdapterName)
 	}
 }
 
@@ -518,7 +587,6 @@ func TestHandleConfig_PutSaveFailureRestoresMemory(t *testing.T) {
 // V16: 通过 testSaveConfigWriter 钩子模拟写入失败
 func TestHandleStart_SaveFailureReturnsOkTrue(t *testing.T) {
 	app := newTestAppServer(t)
-	app.PostInit()
 
 	// 先保存一份原始配置
 	originalConfig := Config{
@@ -528,7 +596,7 @@ func TestHandleStart_SaveFailureReturnsOkTrue(t *testing.T) {
 		LeaseMinutes: 60,
 		WebPort:      8765,
 	}
-	app.config = originalConfig
+	app.setTestConfig(originalConfig)
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("首次 saveConfig 失败: %v", err)
 	}
@@ -573,7 +641,7 @@ func TestHandleStart_SaveFailureReturnsOkTrue(t *testing.T) {
 	}
 
 	// 验证 DHCP 服务确实在运行
-	if !app.dhcpSrv.IsRunning() {
+	if !app.servers[defaultInstanceID].IsRunning() {
 		t.Error("DHCP 服务应在运行中")
 	}
 
@@ -583,17 +651,17 @@ func TestHandleStart_SaveFailureReturnsOkTrue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var loaded Config
+	var loaded diskConfig
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
 	// 原配置 AdapterName 为空字符串(原始值)
-	if loaded.AdapterName != "" {
-		t.Errorf("原配置 AdapterName 应为空(原始值), 实际 %s", loaded.AdapterName)
+	if loaded.Instances[0].AdapterName != "" {
+		t.Errorf("原配置 AdapterName 应为空(原始值), 实际 %s", loaded.Instances[0].AdapterName)
 	}
 
 	// 清理: 停止 DHCP 服务
-	app.dhcpSrv.Stop()
+	app.servers[defaultInstanceID].Stop()
 }
 
 // TestHandleConfig_PutSuccessUpdatesMemory PUT 成功时内存配置被更新
@@ -613,7 +681,7 @@ func TestHandleConfig_PutSuccessUpdatesMemory(t *testing.T) {
 
 	// 验证内存配置已更新
 	app.mu.RLock()
-	memConfig := app.config
+	memConfig := app.config.Instances[0]
 	app.mu.RUnlock()
 	if memConfig.AdapterName != "NewAdapter" {
 		t.Errorf("内存配置 AdapterName 应为 NewAdapter, 实际 %s", memConfig.AdapterName)

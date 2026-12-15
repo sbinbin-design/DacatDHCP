@@ -34,6 +34,9 @@ var messageTables = map[string]map[string]string{
 // 收口: 移除 msgbox.title(改由调用方读取 version.ProductName())
 // 含产品名的文案使用 %s 占位符,避免硬编码 DacatDHCP
 var zhCNMessages = map[string]string{
+	"tray.instances_stopped": "DHCP：全部停止",
+	"tray.instance_running":  "DHCP：%d 个实例运行中",
+	"tray.instances_running": "DHCP：%d 个实例运行中",
 	// 托盘状态菜单(右键菜单顶部只读项)
 	"tray.dhcp_running": "DHCP：运行中",
 	"tray.dhcp_stopped": "DHCP：已停止",
@@ -60,6 +63,9 @@ var zhCNMessages = map[string]string{
 
 // enUSMessages 英文文案表
 var enUSMessages = map[string]string{
+	"tray.instances_stopped":        "DHCP: All stopped",
+	"tray.instance_running":         "DHCP: %d instance running",
+	"tray.instances_running":        "DHCP: %d instances running",
 	"tray.dhcp_running":             "DHCP: Running",
 	"tray.dhcp_stopped":             "DHCP: Stopped",
 	"tray.exiting":                  "Exiting",

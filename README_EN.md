@@ -15,14 +15,16 @@ DacatDHCP is a portable lightweight DHCP service tool for Windows. It packages t
 
 - **Single-EXE deployment**: The frontend UI, icons, and version resources are embedded into the binary via `go:embed`. Release requires only `DacatDHCP.exe`.
 - **Graphical management**: Manage via a browser at `http://127.0.0.1:8765` — adapter selection, address pool configuration, lease viewing, and runtime logs.
-- **Adapter binding**: The DHCP service binds only to the manually selected adapter and does not affect other adapters.
+- **Multiple instances**: One process manages multiple DHCP services. Each instance exclusively uses one adapter and can be configured, started, and stopped independently.
+- **Instance management**: Create, rename, delete, and switch instances. The default instance cannot be deleted; stop a running instance before deleting it.
+- **Static mappings**: MAC-IP mappings, address pools, and lease views are managed per instance.
 - **Address pool management**: Automatically excludes the network address, broadcast address, and server IP. Supports up to 4096 addresses with one-click recommended pool autofill.
 - **Optional gateway and DNS**: Both gateway and DNS are optional — leave empty to skip the corresponding Option. The gateway must not fall within the address pool range.
 - **Lease lifecycle**: DISCOVER creates a 60-second pending Offer; REQUEST converts it to an active lease after validation. REQUEST ACKs only if the requested IP is available, otherwise NAKs.
 - **Dark and light themes**: Supports Light / Dark themes. Click the theme icon button at the top to toggle. The choice is saved locally and persists across refreshes and restarts.
 - **Chinese/English i18n**: The UI supports Chinese and English. The language choice is saved locally; the first launch auto-selects based on the system language.
-- **System tray**: Minimizes to the tray. Double-click to reopen the console; right-click for status and exit.
-- **Single instance**: Re-launching opens the existing console and exits the new process.
+- **System tray**: Double-click to reopen the console; right-click for aggregate instance status and exit. Logs are displayed together.
+- **Single process**: Re-launching opens the existing console and exits the new process. One process can run multiple DHCP service instances.
 - **Safe shutdown**: Handles Windows shutdown, logoff, and session-end events to ensure DHCP port, HTTP port, and background goroutines are released.
 
 ## Supported Systems
@@ -47,26 +49,34 @@ Internet Explorer 11 is not supported. Opening the management URL in IE11 displa
 
 1. Run `DacatDHCP.exe` as an administrator (the program auto-elevates).
 2. On startup, the browser automatically opens the management console at `http://127.0.0.1:8765`.
-3. In the console, select the service adapter, configure the address pool, and click "Start DHCP".
-4. When minimized, the program stays in the system tray. Double-click the tray icon to reopen the console.
+3. Use "Manage Instances" to create, rename, or delete stopped non-default instances, and use the selector to switch instances.
+4. Select an adapter not assigned to another instance, configure and save the pool, then click "Start DHCP". Start and stop each instance independently.
+5. Double-click the system tray icon to reopen the console.
 
 If port 8765 is occupied, the program shows an error and exits — it will not leave a background process without a UI.
 
 ## Configuration
 
-The configuration file is located at `data/config.json` next to the executable and is auto-created on first run. Configurable fields:
+The configuration file is located at `data/config.json` next to the executable. The new format uses `config_version: 2`; global fields are `web_port` (default 8765), `language`, and `instances`. Each instance contains:
 
 | Field | Description |
 | --- | --- |
+| `id`, `name` | Instance identifier and name |
 | `adapter_name` | Adapter the service binds to |
 | `pool_start` | Address pool start IP |
 | `pool_end` | Address pool end IP |
 | `lease_minutes` | Lease time in minutes |
-| `web_port` | Management page port (default 8765) |
 | `gateway` | Default gateway (optional; leave empty to skip Option 3) |
 | `dns_servers` | DNS server list (optional; up to 3; leave empty to skip Option 6) |
+| `static_leases` | MAC-IP mappings for this instance |
 
-Runtime logs are written to `data/dhcpsrv.log`. The `data` directory and config file are not included in the source or release packages — they are generated at runtime.
+Runtime logs are written to `data/dhcpsrv.log` with instance identifiers. Release packages do not include the `data` directory or user configuration.
+
+### Upgrade and rollback
+
+Exit the old program and back up the entire `data` directory before upgrading. The new version automatically migrates the V1.0.3 flat configuration into the default instance, preserving settings and MAC-IP mappings. The original file is backed up as `data/config.json.v1.bak`; an existing backup is not overwritten.
+
+Older versions should not read the new multi-instance configuration. To roll back, exit the new program, back up the new configuration, then restore a compatible old `config.json` (for example, the migration backup) and the old EXE.
 
 ## Starting and Stopping DHCP
 

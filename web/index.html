@@ -57,6 +57,14 @@
             </div>
         </header>
 
+        <section class="instance-bar">
+            <label for="instance-select" data-i18n="instance.current">当前实例</label>
+            <select id="instance-select" disabled></select>
+            <span id="instance-state" class="instance-state"></span>
+            <span id="instance-count" class="instance-count"></span>
+            <button type="button" class="btn-mini" id="btn-instances" data-i18n="instance.manage">管理实例</button>
+        </section>
+
         <!-- V11重构: 主内容区使用 CSS Grid,左状态卡/中上配置中下租约/右上日志右下安全提示 -->
         <main class="layout">
             <!-- 左列: 服务状态卡(独立占左列,跨两行) -->
@@ -128,10 +136,13 @@
 
             <!-- 中列上方: 网卡与地址池配置 -->
             <section class="card card-config grid-area-config">
-                <h2 class="card-title">
-                    <svg class="title-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v6m0 8v6M2 12h6m8 0h6"/><circle cx="12" cy="12" r="3"/></svg>
-                    <span data-i18n="section.config">网卡与地址池配置</span>
-                </h2>
+                <div class="card-title-row">
+                    <h2 class="card-title card-title-inline">
+                        <svg class="title-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v6m0 8v6M2 12h6m8 0h6"/><circle cx="12" cy="12" r="3"/></svg>
+                        <span data-i18n="section.config">网卡与地址池配置</span>
+                    </h2>
+                    <button type="button" class="btn-mini" id="btn-config-save" data-i18n="instance.save" disabled>保存</button>
+                </div>
                 <!-- V11重构: 逐行横向表单,标签列宽统一,控件列自适应;禁止 auto-fit 多列 -->
                 <div class="form-rows">
                     <div class="form-row">
@@ -334,6 +345,25 @@
                 <span id="footer-right-text"></span>
             </div>
         </footer>
+    </div>
+
+    <div class="modal-overlay" id="instances-modal" style="display:none;">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 data-i18n="instance.manage">管理实例</h3>
+                <button type="button" class="modal-close" id="btn-instances-close">×</button>
+            </div>
+            <div class="modal-body">
+                <div id="instances-list" class="instances-list"></div>
+                <div class="form-group">
+                    <label for="instance-name" data-i18n="instance.name">实例名称</label>
+                    <input type="text" id="instance-name">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-primary" id="btn-instance-add" data-i18n="instance.add">新增</button>
+            </div>
+        </div>
     </div>
 
     <!-- 设置弹窗(V10: 删除主题选项,仅保留语言) -->

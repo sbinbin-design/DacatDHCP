@@ -306,7 +306,7 @@ func TestConfig_SaveReloadGatewayDNS(t *testing.T) {
 	app := newTestAppServer(t)
 
 	// 设置含网关和 DNS 的配置
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName:  "Ethernet",
 		PoolStart:    "192.168.1.100",
 		PoolEnd:      "192.168.1.200",
@@ -314,7 +314,7 @@ func TestConfig_SaveReloadGatewayDNS(t *testing.T) {
 		WebPort:      8765,
 		Gateway:      "192.168.1.254",
 		DNSServers:   []string{"8.8.8.8", "8.8.4.4"},
-	}
+	})
 	// V15修复: 必须断言 saveConfig 返回值,禁止忽略错误
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("saveConfig 失败: %v", err)
@@ -326,18 +326,18 @@ func TestConfig_SaveReloadGatewayDNS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var loaded Config
+	var loaded diskConfig
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
-	if loaded.Gateway != "192.168.1.254" {
-		t.Errorf("重新加载后 Gateway 应为 192.168.1.254，实际: %q", loaded.Gateway)
+	if loaded.Instances[0].Gateway != "192.168.1.254" {
+		t.Errorf("重新加载后 Gateway 应为 192.168.1.254，实际: %q", loaded.Instances[0].Gateway)
 	}
-	if len(loaded.DNSServers) != 2 {
-		t.Fatalf("重新加载后应有 2 个 DNS，实际: %d", len(loaded.DNSServers))
+	if len(loaded.Instances[0].DNSServers) != 2 {
+		t.Fatalf("重新加载后应有 2 个 DNS，实际: %d", len(loaded.Instances[0].DNSServers))
 	}
-	if loaded.DNSServers[0] != "8.8.8.8" || loaded.DNSServers[1] != "8.8.4.4" {
-		t.Errorf("重新加载后 DNS 不一致: %v", loaded.DNSServers)
+	if loaded.Instances[0].DNSServers[0] != "8.8.8.8" || loaded.Instances[0].DNSServers[1] != "8.8.4.4" {
+		t.Errorf("重新加载后 DNS 不一致: %v", loaded.Instances[0].DNSServers)
 	}
 }
 
@@ -345,7 +345,7 @@ func TestConfig_SaveReloadGatewayDNS(t *testing.T) {
 func TestConfig_EmptyGatewayDNS(t *testing.T) {
 	app := newTestAppServer(t)
 
-	app.config = Config{
+	app.setTestConfig(Config{
 		AdapterName:  "Ethernet",
 		PoolStart:    "192.168.1.100",
 		PoolEnd:      "192.168.1.200",
@@ -353,7 +353,7 @@ func TestConfig_EmptyGatewayDNS(t *testing.T) {
 		WebPort:      8765,
 		Gateway:      "",
 		DNSServers:   nil,
-	}
+	})
 	// V15修复: 必须断言 saveConfig 返回值,禁止忽略错误
 	if err := app.saveConfig(); err != nil {
 		t.Fatalf("saveConfig 失败: %v", err)
@@ -364,15 +364,15 @@ func TestConfig_EmptyGatewayDNS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取配置文件失败: %v", err)
 	}
-	var loaded Config
+	var loaded diskConfig
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		t.Fatalf("解析配置文件失败: %v", err)
 	}
-	if loaded.Gateway != "" {
-		t.Errorf("空网关保存后应为空，实际: %q", loaded.Gateway)
+	if loaded.Instances[0].Gateway != "" {
+		t.Errorf("空网关保存后应为空，实际: %q", loaded.Instances[0].Gateway)
 	}
 	// nil 切片序列化为 null 或不存在，反序列化后可能为 nil 或空
-	if len(loaded.DNSServers) != 0 {
-		t.Errorf("空 DNS 保存后应为空，实际: %v", loaded.DNSServers)
+	if len(loaded.Instances[0].DNSServers) != 0 {
+		t.Errorf("空 DNS 保存后应为空，实际: %v", loaded.Instances[0].DNSServers)
 	}
 }

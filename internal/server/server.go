@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// Config 持久化配置
+// Config 是旧版配置和 /api/config 的平面格式。
 type Config struct {
 	AdapterName  string              `json:"adapter_name"`
 	PoolStart    string              `json:"pool_start"`
@@ -53,9 +53,10 @@ func DefaultConfig() Config {
 // AppServer HTTP API 服务器，管理 DHCP 服务生命周期
 type AppServer struct {
 	mu             sync.RWMutex
-	dhcpSrv        *dhcp.Server
+	lifecycle      sync.Mutex // 串行协调启动、停止、删除及退出
+	servers        map[string]*dhcp.Server
 	logger         *Logger
-	config         Config
+	config         diskConfig
 	configDir      string
 	webFS          fs.FS
 	listener       net.Listener // V1修复: 先创建 listener，确认绑定成功再开浏览器
@@ -102,54 +103,35 @@ func NewAppServer(dataDir string, webFS fs.FS) (*AppServer, error) {
 		return nil, err
 	}
 
-	// V1修复: 先加载 config.json（配置加载顺序：config.json → 网卡列表 → 恢复已保存网卡）
-	config := DefaultConfig()
-	configPath := filepath.Join(dataDir, "config.json")
-	if data, err := os.ReadFile(configPath); err == nil {
-		json.Unmarshal(data, &config)
+	a := &AppServer{logger: logger, configDir: dataDir, webFS: webFS, servers: make(map[string]*dhcp.Server)}
+	if err := a.loadConfig(); err != nil {
+		logger.Close()
+		return nil, fmt.Errorf("加载配置失败: %w", err)
 	}
 	// 语言重构: 不再用空配置覆盖 main.go 已确定的语言
 	// 配置中 Language 有效时采用配置值,无效或缺失时沿用当前全局语言(由 main.go 通过配置或 Windows 检测设置)
 	// 后续 saveConfig 时会写入标准值,实现旧配置迁移
 	// 必须在任何 MessageBox 之前完成(由 main 在 NewAppServer 之前预先调用 i18n.SetLanguage)
-	if parsed, ok := i18n.ParseLanguage(config.Language); ok {
+	if parsed, ok := i18n.ParseLanguage(a.config.Language); ok {
 		i18n.SetLanguage(parsed)
-		config.Language = parsed
+		a.config.Language = parsed
 	} else {
 		// 配置无效或缺失: 沿用 main.go 已设置的全局语言,确保 config.Language 写入标准值
-		config.Language = i18n.GetLanguage()
+		a.config.Language = i18n.GetLanguage()
 	}
 
-	// 创建 DHCP 服务器
-	dhcpSrv := dhcp.NewServer()
-	dhcpSrv.SetLogFunc(func(format string, args ...interface{}) {
-		logger.Log(format, args...)
-	})
+	for _, c := range a.config.Instances {
+		a.servers[c.ID] = a.newDHCPServer(c.ID)
+	}
 
 	// P0安全: 每次启动使用 crypto/rand 生成 CSRF 令牌,不写入配置/日志/接口
 	csrfToken, err := generateCSRFToken()
 	if err != nil {
+		logger.Close()
 		return nil, fmt.Errorf("生成 CSRF 令牌失败: %v", err)
 	}
-
-	return &AppServer{
-		dhcpSrv:   dhcpSrv,
-		logger:    logger,
-		config:    config,
-		configDir: dataDir,
-		webFS:     webFS,
-		csrfToken: csrfToken,
-	}, nil
-}
-
-// PostInit 初始化回调连接（V3: 在 main.go 创建 AppServer 后、Start 前调用）
-// 必须在 AppServer 创建后调用，因为回调需要访问 AppServer 自身
-func (a *AppServer) PostInit() {
-	// V3: DHCP 自动停止时通知托盘更新状态
-	// V8: 回调接收停止原因（当前未使用，保留供未来扩展）
-	a.dhcpSrv.SetOnAutoStop(func(_ string) {
-		a.notifyStatusChange()
-	})
+	a.csrfToken = csrfToken
+	return a, nil
 }
 
 // buildMux 构建路由 mux(不含安全中间件)
@@ -170,6 +152,7 @@ func (a *AppServer) buildMux() *http.ServeMux {
 	// API 路由
 	mux.HandleFunc("/api/adapters", a.handleAdapters)
 	mux.HandleFunc("/api/config", a.handleConfig)
+	mux.HandleFunc("/api/instances", a.handleInstances)
 	mux.HandleFunc("/api/start", a.handleStart)
 	mux.HandleFunc("/api/stop", a.handleStop)
 	mux.HandleFunc("/api/status", a.handleStatus)
@@ -239,6 +222,9 @@ func (a *AppServer) Close() {
 // CloseServices V8: 停止 DHCP 和 HTTP 服务，不关闭日志
 // 供退出流程在 tray.RequestExit 之前调用
 func (a *AppServer) CloseServices() {
+	a.SetClosing()
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	a.mu.Lock()
 
 	// V5: 先清除状态变化回调
@@ -246,19 +232,19 @@ func (a *AppServer) CloseServices() {
 	// 语言新增: 同步清除语言变化回调,避免托盘销毁后旧回调继续触发
 	a.onLanguageChange = nil
 
-	// V1修复: 先停止 DHCP 服务（如果运行中），Stop() 内部会等待全部协程退出
-	// V9修复: 程序退出路径使用 StopForShutdown，清空 status.error 不残留错误提示
-	if a.dhcpSrv != nil && a.dhcpSrv.IsRunning() {
-		a.mu.Unlock() // Stop() 内部也需要锁，先释放避免死锁
-		a.dhcpSrv.StopForShutdown()
-		a.mu.Lock()
+	servers := make([]*dhcp.Server, 0, len(a.servers))
+	for _, s := range a.servers {
+		servers = append(servers, s)
+	}
+	a.mu.Unlock()
+	for _, s := range servers {
+		s.StopForShutdown()
 	}
 
 	// 关闭 HTTP 服务器
 	if a.httpSrv != nil {
 		a.httpSrv.Close()
 	}
-	a.mu.Unlock()
 }
 
 // CloseLogger V8: 刷新并关闭日志文件
@@ -269,10 +255,29 @@ func (a *AppServer) CloseLogger() {
 	}
 }
 
-// IsDHCPRunning 检查 DHCP 服务是否运行中
-// V2: 供托盘退出确认使用
+// RunningInstanceCount 返回当前运行的 DHCP 实例数量。
+func (a *AppServer) RunningInstanceCount() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	count := 0
+	for _, s := range a.servers {
+		if s.IsRunning() {
+			count++
+		}
+	}
+	return count
+}
+
+// IsDHCPRunning 检查是否有 DHCP 服务运行，供退出确认使用。
 func (a *AppServer) IsDHCPRunning() bool {
-	return a.dhcpSrv != nil && a.dhcpSrv.IsRunning()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, s := range a.servers {
+		if s.IsRunning() {
+			return true
+		}
+	}
+	return false
 }
 
 // SetClosing 设置退出标志，拒绝新的 Web API 操作
@@ -413,15 +418,25 @@ func (a *AppServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		a.mu.RLock()
-		writeJSON(w, http.StatusOK, a.config)
-		a.mu.RUnlock()
+		defer a.mu.RUnlock()
+		c, _ := a.instance(w, r)
+		if c != nil {
+			writeJSON(w, http.StatusOK, c.apiConfig(a.config))
+		}
 
 	case http.MethodPut:
 		a.mu.Lock()
 		defer a.mu.Unlock()
 
-		// 运行时禁止修改配置
-		if a.dhcpSrv.IsRunning() {
+		if a.closing {
+			writeError(w, http.StatusServiceUnavailable, errCodeServiceClosing, "服务正在关闭")
+			return
+		}
+		c, s := a.instance(w, r)
+		if c == nil {
+			return
+		}
+		if s.IsRunning() {
 			writeError(w, http.StatusBadRequest, errCodeServiceRunning, "服务运行中，无法修改配置")
 			return
 		}
@@ -434,6 +449,10 @@ func (a *AppServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeError(w, http.StatusBadRequest, errCodeInvalidConfig, "配置格式错误")
+			return
+		}
+		if a.adapterOwnedByOther(c.ID, cfg.AdapterName) {
+			writeError(w, http.StatusBadRequest, errCodeAdapterInUse, "网卡已分配给其他实例")
 			return
 		}
 
@@ -451,13 +470,23 @@ func (a *AppServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 				adapterIP, subnetMask, _ = findAdapterIP(cfg.AdapterName)
 			}
 		}
-		// 解析地址池（缺失时跳过池内检查）
-		var poolStart, poolEnd net.IP
-		if cfg.PoolStart != "" {
-			poolStart = net.ParseIP(cfg.PoolStart)
+		// 保存允许地址池为空，已填写的地址必须是 IPv4。
+		poolStart, poolEnd := net.ParseIP(cfg.PoolStart), net.ParseIP(cfg.PoolEnd)
+		if cfg.PoolStart != "" && (poolStart.To4() == nil || strings.Contains(cfg.PoolStart, ":")) {
+			writeError(w, http.StatusBadRequest, errCodeInvalidConfig, "起始地址无效")
+			return
 		}
-		if cfg.PoolEnd != "" {
-			poolEnd = net.ParseIP(cfg.PoolEnd)
+		if cfg.PoolEnd != "" && (poolEnd.To4() == nil || strings.Contains(cfg.PoolEnd, ":")) {
+			writeError(w, http.StatusBadRequest, errCodeInvalidConfig, "结束地址无效")
+			return
+		}
+		if poolStart != nil && poolEnd != nil && ipToUint32(poolStart) > ipToUint32(poolEnd) {
+			writeError(w, http.StatusBadRequest, errCodePoolOrderInvalid, "起始地址不能大于结束地址")
+			return
+		}
+		if cfg.LeaseMinutes <= 0 {
+			writeError(w, http.StatusBadRequest, errCodeInvalidConfig, "租约时间必须大于 0")
+			return
 		}
 		// V1.0.2新增: 保存配置前校验地址池和网关必须与网卡同子网（早于 validateGateway 拦截）
 		if code, err := validatePoolSubnet(adapterIP, subnetMask, cfg.Gateway, poolStart, poolEnd); err != nil {
@@ -487,19 +516,13 @@ func (a *AppServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.DNSServers = ipSliceToStrings(dnsIPs)
 
-		// 语言新增: PUT /api/config 不修改 Language 字段,Language 由 /api/language 独立管理
-		// 在 a.config = cfg 之前保留当前 Language,避免被请求体覆盖为空
-		cfg.Language = a.config.Language
-		// V1.0.3新增: PUT /api/config 不修改 StaticLeases,由 /api/reservations 独立管理
-		cfg.StaticLeases = a.config.StaticLeases
-
-		// V14: 先保存配置到文件,成功后再更新内存配置,禁止写入失败仍更新内存或返回 ok
-		// 临时设置 a.config 供 saveConfig 序列化,失败则恢复原值
-		oldConfig := a.config
-		a.config = cfg
+		// 全局设置和固定映射由各自的接口管理。
+		cfg.StaticLeases = c.StaticLeases
+		oldConfig := *c
+		*c = cfg.instance(c.ID, c.Name)
 		if err := a.saveConfig(); err != nil {
 			// 保存失败,恢复内存配置,返回 config_save_failed
-			a.config = oldConfig
+			*c = oldConfig
 			writeError(w, http.StatusInternalServerError, errCodeConfigSaveFailed, err.Error())
 			return
 		}
@@ -519,6 +542,8 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	a.mu.Lock()
 
 	// V2: 退出过程中拒绝新操作
@@ -528,7 +553,12 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if a.dhcpSrv.IsRunning() {
+	c, s := a.instance(w, r)
+	if c == nil {
+		a.mu.Unlock()
+		return
+	}
+	if s.IsRunning() {
 		a.mu.Unlock()
 		writeError(w, http.StatusBadRequest, errCodeServiceRunning, "DHCP 服务已在运行")
 		return
@@ -552,6 +582,16 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errCodeInvalidRequest, "请求格式错误")
 		return
 	}
+	if req.AdapterName == "" {
+		a.mu.Unlock()
+		writeError(w, http.StatusBadRequest, errCodeMissingAdapter, "缺少网卡名称")
+		return
+	}
+	if a.adapterOwnedByOther(c.ID, req.AdapterName) {
+		a.mu.Unlock()
+		writeError(w, http.StatusBadRequest, errCodeAdapterInUse, "网卡已分配给其他实例")
+		return
+	}
 
 	// 查找网卡的 IP 和子网掩码
 	// V11新增: 使用 findAdapterIPWithCode 返回稳定错误码
@@ -572,6 +612,16 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 		writeError(w, http.StatusBadRequest, adapterCode, findErr.Error())
 		return
+	}
+	for id, other := range a.servers {
+		if id != c.ID {
+			status := other.Status()
+			if status.Running && status.ServerIP == adapterIP.String() {
+				a.mu.Unlock()
+				writeError(w, http.StatusBadRequest, errCodeAdapterInUse, "本地 IPv4 地址已被其他实例使用")
+				return
+			}
+		}
 	}
 
 	poolStart := net.ParseIP(req.PoolStart)
@@ -610,18 +660,18 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	// V1.0.3新增: 启动前校验固定映射（MAC 重复/IP 重复/跨网段/与网卡网关冲突）
 	// V1.0.3修复: 阻断性校验仅对 enabled=true 生效,enabled=false 不阻止启动
-	if code, err := validateReservationsForStart(a.config.StaticLeases, adapterIP, subnetMask, gatewayIP); err != nil {
+	if code, err := validateReservationsForStart(c.StaticLeases, adapterIP, subnetMask, gatewayIP); err != nil {
 		a.mu.Unlock()
 		writeError(w, http.StatusBadRequest, code, err.Error())
 		return
 	}
 
 	// V1.0.3新增: 将启用的固定映射传递给 DHCP 服务器
-	a.dhcpSrv.SetStaticLeases(buildDHCPStaticLeases(a.config.StaticLeases))
+	s.SetStaticLeases(buildDHCPStaticLeases(c.StaticLeases))
 
 	// 启动 DHCP 服务（V1修复: 地址池校验已移入 NewLeaseStore）
 	// V2新增: 传入网关/DNS（已校验），为空则不下发 Option 3/6
-	if err := a.dhcpSrv.Start(req.AdapterName, adapterIP, subnetMask, poolStart, poolEnd, req.LeaseMinutes, gatewayIP, dnsIPs); err != nil {
+	if err := s.Start(req.AdapterName, adapterIP, subnetMask, poolStart, poolEnd, req.LeaseMinutes, gatewayIP, dnsIPs); err != nil {
 		a.mu.Unlock()
 		// V11新增: 按 dhcpSrv.Start 错误内容映射稳定错误码
 		// V13: 未匹配的错误统一返回 internal_error,禁止空 code
@@ -643,12 +693,12 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 	// 更新并保存配置（V2新增: 保存网关和规范化后的 DNS）
 	// V14: saveConfig 失败时 DHCP 已启动,必须明确返回错误码 config_save_failed
 	// 禁止前端只收到普通启动失败而误判服务状态(实际服务已启动)
-	a.config.AdapterName = req.AdapterName
-	a.config.PoolStart = req.PoolStart
-	a.config.PoolEnd = req.PoolEnd
-	a.config.LeaseMinutes = req.LeaseMinutes
-	a.config.Gateway = strings.TrimSpace(req.Gateway)
-	a.config.DNSServers = ipSliceToStrings(dnsIPs)
+	c.AdapterName = req.AdapterName
+	c.PoolStart = req.PoolStart
+	c.PoolEnd = req.PoolEnd
+	c.LeaseMinutes = req.LeaseMinutes
+	c.Gateway = strings.TrimSpace(req.Gateway)
+	c.DNSServers = ipSliceToStrings(dnsIPs)
 	if saveErr := a.saveConfig(); saveErr != nil {
 		a.mu.Unlock()
 		// 服务已启动但配置保存失败,日志记录并返回明确错误码
@@ -671,7 +721,7 @@ func (a *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleStop 处理停止 DHCP 服务
-// V6: 禁止持有 a.mu 调用 dhcpSrv.Stop()（Stop 内部等待协程退出，可能触发回调死锁）
+// Stop 等待 DHCP 协程退出时不持有 a.mu。
 // V13: 方法不允许统一使用 writeError
 // P0安全收口: 明确要求空正文或空 JSON 对象 {},禁止携带超大或无关正文
 func (a *AppServer) handleStop(w http.ResponseWriter, r *http.Request) {
@@ -690,6 +740,8 @@ func (a *AppServer) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	a.mu.Lock()
 	// V2: 退出过程中拒绝新操作
 	if a.closing {
@@ -697,7 +749,12 @@ func (a *AppServer) handleStop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, errCodeServiceClosing, "服务正在关闭")
 		return
 	}
-	running := a.dhcpSrv.IsRunning()
+	c, s := a.instance(w, r)
+	if c == nil {
+		a.mu.Unlock()
+		return
+	}
+	running := s.IsRunning()
 	a.mu.Unlock()
 
 	if !running {
@@ -706,7 +763,7 @@ func (a *AppServer) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// V6: 不持有 a.mu 调用 Stop()，Stop 内部会等待协程退出
-	a.dhcpSrv.Stop()
+	s.Stop()
 
 	a.notifyStatusChange()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -720,8 +777,12 @@ func (a *AppServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status := a.dhcpSrv.Status()
-	writeJSON(w, http.StatusOK, status)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	c, s := a.instance(w, r)
+	if c != nil {
+		writeJSON(w, http.StatusOK, s.Status())
+	}
 }
 
 // handleLeases 处理租约列表 API
@@ -732,7 +793,13 @@ func (a *AppServer) handleLeases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	leases := a.dhcpSrv.Leases()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	c, s := a.instance(w, r)
+	if c == nil {
+		return
+	}
+	leases := s.Leases()
 	if leases == nil {
 		leases = []dhcp.LeaseJSON{}
 	}
@@ -774,10 +841,9 @@ func (a *AppServer) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.mu.RLock()
-	closing := a.closing
-	a.mu.RUnlock()
-	if closing {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing {
 		writeError(w, http.StatusServiceUnavailable, errCodeServiceClosing, "服务正在关闭")
 		return
 	}
@@ -1300,6 +1366,9 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 // 后端错误优先返回稳定 code,同时保留 msg 兼容旧前端
 // V13: 补齐 invalid_gateway/invalid_dns,所有 API 错误统一非空 code
 const (
+	errCodeInstanceNotFound      = "instance_not_found"
+	errCodeAdapterInUse          = "adapter_in_use"
+	errCodeDefaultInstance       = "default_instance_protected"
 	errCodeMethodNotAllowed      = "method_not_allowed"
 	errCodeServiceRunning        = "service_running"
 	errCodeServiceNotRunning     = "service_not_running"

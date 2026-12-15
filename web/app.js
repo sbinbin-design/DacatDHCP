@@ -21,6 +21,17 @@
     var reservationsList = [];  // V1.0.3新增: 固定映射缓存,GET 拉取后用于本地增删改后整体 PUT
     var editingResvMac = null;  // V1.0.3新增: 当前编辑的 MAC(null 表示新增)
     var serviceRunning = false; // V1.0.3新增: 服务运行状态标记,用于禁用固定映射行内操作按钮(与 btn-resv-add 一致)
+    var instances = [];
+    var currentInstance = "";
+    var instanceGeneration = 0;
+    var instanceListSeq = 0;
+    var statusReqSeq = 0;
+    var leaseReqSeq = 0;
+    var instanceReady = false;
+    var instanceLoading = false;
+    var writeBusy = false;
+    var savedForm = "";
+    var rawLogs = [];
 
     // ---- 工具函数 ----
 
@@ -59,13 +70,15 @@
         }
         xhr.onreadystatechange = function () {
             if (xhr.readyState === 4) {
-                if (xhr.status === 200) {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    var resp;
                     try {
-                        var resp = JSON.parse(xhr.responseText);
-                        callback(null, resp);
+                        resp = xhr.responseText ? JSON.parse(xhr.responseText) : null;
                     } catch (e) {
                         callback(e, null);
+                        return;
                     }
+                    callback(null, resp);
                 } else {
                     try {
                         var errResp = JSON.parse(xhr.responseText);
@@ -177,6 +190,271 @@
                "-" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
     }
 
+    function instanceURL(url, id) {
+        return url + (url.indexOf("?") < 0 ? "?" : "&" ) + "instance_id=" + encodeURIComponent(id);
+    }
+
+    // 实例相关的全局读取也绑定切换代次，例如网卡和地址池推荐。
+    function instanceRead(url, callback, globalRead) {
+        var id = currentInstance;
+        var generation = instanceGeneration;
+        get(globalRead ? url : instanceURL(url, id), function (err, data) {
+            if (id !== currentInstance || generation !== instanceGeneration) return;
+            if (err && err.code === "instance_not_found") {
+                if (!writeBusy) recoverInstances();
+                return;
+            }
+            callback(err, data);
+        });
+    }
+
+    function instanceName(id) {
+        for (var i = 0; i < instances.length; i++) {
+            if (instances[i].id === id) return instances[i].name;
+        }
+        return id;
+    }
+
+    function renderInstanceBar() {
+        var select = document.getElementById("instance-select");
+        select.innerHTML = "";
+        var running = 0;
+        var selectedRunning = false;
+        for (var i = 0; i < instances.length; i++) {
+            var item = instances[i];
+            var option = document.createElement("option");
+            option.value = item.id;
+            option.textContent = item.name;
+            select.appendChild(option);
+            if (item.status.running) running++;
+            if (item.id === currentInstance) selectedRunning = item.status.running;
+        }
+        select.value = currentInstance;
+        setText("instance-state", currentInstance ? I18N.t(selectedRunning ? "status.running" : "status.stopped") : "");
+        setText("instance-count", instances.length > 1
+            ? I18N.t("instance.running_count").replace("%s", running).replace("%s", instances.length) : "");
+        updateControls();
+    }
+
+    function renderInstanceList() {
+        var list = document.getElementById("instances-list");
+        list.textContent = "";
+        for (var i = 0; i < instances.length; i++) {
+            (function (item) {
+                var row = document.createElement("div");
+                row.className = "instance-row";
+                var desc = document.createElement("div");
+                desc.className = "instance-description";
+                var name = document.createElement("div");
+                name.textContent = item.name;
+                desc.appendChild(name);
+                var detail = document.createElement("div");
+                detail.className = "instance-detail";
+                var parts = [item.adapter_name || I18N.t("instance.unconfigured"),
+                    I18N.t(item.status.running ? "status.running" : "status.stopped")];
+                if (item.status.running && item.status.server_ip) parts.push(item.status.server_ip);
+                detail.textContent = parts.join(" · ");
+                desc.appendChild(detail);
+                row.appendChild(desc);
+                var actions = document.createElement("div");
+                actions.className = "instance-actions";
+                function action(key, fn, disabled) {
+                    var button = document.createElement("button");
+                    button.type = "button";
+                    button.className = "btn-mini";
+                    button.textContent = I18N.t(key);
+                    button.disabled = writeBusy || disabled;
+                    button.addEventListener("click", fn);
+                    actions.appendChild(button);
+                }
+                action("instance.select", function () {
+                    if (switchInstance(item.id)) closeInstances();
+                }, item.id === currentInstance);
+                action("instance.rename", function () {
+                    var name = prompt(I18N.t("instance.rename_prompt").replace("%s", item.name), item.name);
+                    if (name && name.trim() && name.trim() !== item.name) {
+                        manageInstance("PUT", item.id, name.trim());
+                    }
+                }, false);
+                action("instance.delete", function () {
+                    if (confirm(I18N.t("instance.delete_confirm").replace("%s", item.name))) {
+                        manageInstance("DELETE", item.id);
+                    }
+                }, item.id === "default" || item.status.running);
+                row.appendChild(actions);
+                list.appendChild(row);
+            })(instances[i]);
+        }
+        document.getElementById("btn-instance-add").disabled = writeBusy;
+    }
+
+    function loadInstances(callback) {
+        var seq = ++instanceListSeq;
+        get("/api/instances", function (err, data) {
+            if (seq !== instanceListSeq) return;
+            if (!err && data) {
+                var previous = JSON.stringify(instances.map(function (i) {
+                    return [i.id, i.name, i.adapter_name, i.status.running, i.status.server_ip];
+                }));
+                instances = data.instances || [];
+                var next = JSON.stringify(instances.map(function (i) {
+                    return [i.id, i.name, i.adapter_name, i.status.running, i.status.server_ip];
+                }));
+                if (previous !== next) {
+                    renderInstanceBar();
+                    if (document.getElementById("instances-modal").style.display === "flex") renderInstanceList();
+                    if (cachedAdapters) renderAdapters(cachedAdapters, false);
+                }
+            }
+            if (callback) callback(err);
+        });
+    }
+
+    function syncInstances() {
+        loadInstances(function (err) {
+            if (err) return;
+            if (!currentInstance) {
+                selectInstance("default");
+                return;
+            }
+            var found = false;
+            for (var i = 0; i < instances.length; i++) {
+                if (instances[i].id === currentInstance) found = true;
+            }
+            if (currentInstance && !found) recoverInstances();
+        });
+    }
+
+    function recoverInstances() {
+        alert(I18N.t("instance.missing"));
+        instanceGeneration++;
+        currentInstance = "";
+        instanceReady = false;
+        instanceLoading = true;
+        writeBusy = false;
+        closeResvModal();
+        closeInstances();
+        resetInstance();
+        renderInstanceBar();
+        loadInstances(function (err) {
+            instanceLoading = false;
+            if (!err) selectInstance("default");
+            else showLoadError();
+        });
+    }
+
+    function showLoadError() {
+        instanceReady = false;
+        instanceLoading = false;
+        setText("error-msg", I18N.t("instance.load_fail"));
+        document.getElementById("error-msg").style.display = "block";
+        updateControls();
+    }
+
+    function closeInstances() {
+        document.getElementById("instances-modal").style.display = "none";
+        document.getElementById("instance-name").value = "";
+    }
+
+    function switchInstance(id) {
+        if (writeBusy || instanceLoading) return false;
+        if (id === currentInstance) return true;
+        if (!confirmDiscard()) {
+            document.getElementById("instance-select").value = currentInstance;
+            return false;
+        }
+        selectInstance(id);
+        return true;
+    }
+
+    function confirmDiscard() {
+        return !savedForm || (savedForm === formSnapshot() &&
+            !document.getElementById("dns-servers").value.trim()) || confirm(I18N.t("instance.discard"));
+    }
+
+    function resetInstance() {
+        adapterReqSeq++;
+        poolReqSeq++;
+        statusReqSeq++;
+        leaseReqSeq++;
+        cachedAdapters = null;
+        poolUserEditing = false;
+        dnsList = [];
+        reservationsList = [];
+        editingResvMac = null;
+        serviceRunning = false;
+        lastStartedAt = null;
+        savedForm = "";
+        var sel = document.getElementById("adapter-select");
+        sel.setAttribute("data-selected", "");
+        sel.value = "";
+        while (sel.options.length > 1) sel.remove(1);
+        var ids = ["pool-start", "pool-end", "gateway", "dns-servers"];
+        for (var i = 0; i < ids.length; i++) document.getElementById(ids[i]).value = "";
+        document.getElementById("lease-time").value = 60;
+        syncDnsDisplay();
+        updateAdapterInfo();
+        renderReservations();
+        setText("server-ip", "-");
+        setText("pool-info", "-");
+        setText("pool-usage", "0 / 0");
+        setText("status-uptime", "-");
+        setText("error-msg", "");
+        document.getElementById("error-msg").style.display = "none";
+        document.getElementById("lease-body").innerHTML = "";
+        setText("lease-total-count", "0");
+        renderStatus({running: false});
+        updateControls();
+    }
+
+    function selectInstance(id) {
+        currentInstance = id;
+        instanceGeneration++;
+        instanceReady = false;
+        instanceLoading = true;
+        closeResvModal();
+        resetInstance();
+        renderInstanceBar();
+        loadConfigAndAdapters();
+    }
+
+    function manageInstance(method, id, name) {
+        if (writeBusy) return;
+        if (method === "POST" && !confirmDiscard()) return;
+        writeBusy = true;
+        instanceListSeq++;
+        updateControls();
+        renderInstanceList();
+        ajax(method, method === "POST" ? "/api/instances" : instanceURL("/api/instances", id),
+            method === "DELETE" ? null : {name: name}, function (err, data) {
+                writeBusy = false;
+                if (err) {
+                    showInstanceError(err);
+                    if (err.code === "instance_not_found") syncInstances();
+                    updateControls();
+                    renderInstanceList();
+                    return;
+                }
+                document.getElementById("instance-name").value = "";
+                if (method === "POST" || (method === "DELETE" && id === currentInstance)) {
+                    var target = method === "POST" ? data.id : "default";
+                    if (method === "POST") instances.push({id: data.id, name: data.name,
+                        adapter_name: "", status: {running: false}});
+                    closeInstances();
+                    selectInstance(target);
+                }
+                loadInstances(function () {
+                    updateControls();
+                    if (document.getElementById("instances-modal").style.display === "flex") renderInstanceList();
+                });
+            });
+    }
+
+    function showInstanceError(err) {
+        if (handleCSRFError(err)) return;
+        alert(I18N.t("instance.operation_fail") + I18N.teByCode(err.code || "", err.message || String(err)));
+    }
+
     // ---- P0安全: 事件绑定(移除 HTML 内联 onclick/onchange,统一通过 addEventListener) ----
     // IE 兼容分支已移除: ie11-check.js 在 app.js 之前加载,IE 环境已被替换为不支持页面
 
@@ -203,6 +481,17 @@
         bindClick("btn-theme", function () { toggleTheme(); });
         bindClick("btn-settings", function () { openSettings(); });
         bindClick("btn-about", function () { openAbout(); });
+        bindChange("instance-select", function () { switchInstance(this.value); });
+        bindClick("btn-instances", function () {
+            document.getElementById("instances-modal").style.display = "flex";
+            renderInstanceList();
+        });
+        bindClick("btn-instances-close", closeInstances);
+        bindClick("btn-instance-add", function () {
+            var name = document.getElementById("instance-name").value.trim();
+            if (name) manageInstance("POST", "", name);
+        });
+        bindClick("btn-config-save", function () { saveConfig(); });
 
         // 服务状态卡: 启动/停止、刷新信息、刷新租约
         bindClick("btn-start", function () { startService(); });
@@ -273,22 +562,27 @@
         // V13新增: 页面初始化时立即渲染占位符,savedIsAdmin/savedVersion 尚未加载时显示"-"
         renderAdmin();
         renderFooterRight();
-        // V1修复: 配置加载顺序：先加载 config.json，再加载网卡列表，最后恢复已保存网卡
-        loadConfigAndAdapters();
+        instanceLoading = true;
+        updateControls();
+        loadInstances(function (err) {
+            instanceLoading = false;
+            if (err) showLoadError();
+            else selectInstance("default");
+        });
         // 版本号从后端 /api/version 动态获取（唯一源: internal/version/versioninfo.json）
         loadVersion();
-        // V11新增: 页面初始化时立即执行刷新,不等待首次轮询
-        refreshStatus();
-        refreshLeases();
         refreshLogs();
-        // V1.0.3新增: 加载固定映射列表
-        loadReservations();
         // V10新增: 启动本机时间时钟(每秒更新)
         startClock();
         // 启动轮询
         pollTimer = setInterval(function () {
-            refreshStatus();
-            refreshLeases();
+            if (!instanceLoading && !writeBusy) {
+                syncInstances();
+                if (instanceReady) {
+                    refreshStatus();
+                    refreshLeases();
+                }
+            }
             refreshLogs();
         }, 3000);
     }
@@ -370,29 +664,29 @@
     // ---- 加载配置和网卡（V1修复: 确保配置先加载，再加载网卡列表恢复已保存选择）----
 
     function loadConfigAndAdapters() {
-        get("/api/config", function (err, cfg) {
-            if (!err && cfg) {
-                var sel = document.getElementById("adapter-select");
-                if (cfg.adapter_name) {
-                    sel.setAttribute("data-selected", cfg.adapter_name);
-                }
-                if (cfg.pool_start) {
-                    document.getElementById("pool-start").value = cfg.pool_start;
-                }
-                if (cfg.pool_end) {
-                    document.getElementById("pool-end").value = cfg.pool_end;
-                }
-                if (cfg.lease_minutes && cfg.lease_minutes > 0) {
-                    document.getElementById("lease-time").value = cfg.lease_minutes;
-                }
-                // V2新增: 恢复已保存的网关
-                document.getElementById("gateway").value = cfg.gateway || "";
-                // V10重构: DNS 改为可视化列表,dns-servers 输入框仅用于录入新条目
-                dnsList = (cfg.dns_servers || []).slice();
-                syncDnsDisplay();
-            }
-            // 配置加载完成后再加载网卡列表（保证 data-selected 已设置）
-            loadAdapters();
+        instanceRead("/api/config", function (err, cfg) {
+            if (err || !cfg) { showLoadError(); return; }
+            document.getElementById("adapter-select").setAttribute("data-selected", cfg.adapter_name || "");
+            document.getElementById("pool-start").value = cfg.pool_start || "";
+            document.getElementById("pool-end").value = cfg.pool_end || "";
+            document.getElementById("lease-time").value = cfg.lease_minutes || 60;
+            document.getElementById("gateway").value = cfg.gateway || "";
+            dnsList = (cfg.dns_servers || []).slice();
+            syncDnsDisplay();
+            loadAdapters(false, function (adapterErr) {
+                if (adapterErr) { showLoadError(); return; }
+                loadReservations(function (resvErr) {
+                    if (resvErr) { showLoadError(); return; }
+                    refreshStatus(function (statusErr) {
+                        if (statusErr) { showLoadError(); return; }
+                        savedForm = formSnapshot();
+                        instanceLoading = false;
+                        instanceReady = true;
+                        updateControls();
+                        refreshLeases();
+                    });
+                });
+            });
         });
     }
 
@@ -402,17 +696,21 @@
     // V13缓存: 网卡 API 数据存入 cachedAdapters,语言切换只重新渲染缓存数据不重新请求
     // V14修复: 增加请求序号 adapterReqSeq,旧回调返回时序号不匹配则跳过 autoFillPool
 
-    function loadAdapters(allowRecommend) {
+    function loadAdapters(allowRecommend, callback) {
         // V14: 语言切换时使用缓存数据,不重新请求 API,保留所有表单值
         if (allowRecommend === false && cachedAdapters) {
             renderAdapters(cachedAdapters, allowRecommend);
+            if (callback) callback(null);
             return;
         }
         // V14: 递增请求序号,此回调返回时若序号不匹配说明有新请求或语言切换发生,跳过 autoFillPool
         adapterReqSeq++;
         var mySeq = adapterReqSeq;
-        get("/api/adapters", function (err, data) {
-            if (err || !data || !data.adapters) return;
+        instanceRead("/api/adapters", function (err, data) {
+            if (err || !data || !data.adapters) {
+                if (callback) callback(err || {message: "Invalid adapter response"});
+                return;
+            }
             // V18修复: 旧回调序号不匹配时直接 return,禁止更新 cachedAdapters
             // 只有当前最新请求才允许同时更新缓存并调用 renderAdapters
             if (mySeq !== adapterReqSeq) {
@@ -422,13 +720,15 @@
             cachedAdapters = data.adapters;
             // V14: 当前回调序号匹配,按调用方意图决定是否推荐地址池
             renderAdapters(data.adapters, allowRecommend);
-        });
+            if (callback) callback(null);
+        }, true);
     }
 
     // V13新增: 渲染网卡下拉框和详情(基于缓存或新拉取的数据)
     function renderAdapters(adapters, allowRecommend) {
         var sel = document.getElementById("adapter-select");
         var selected = sel.getAttribute("data-selected") || "";
+        var found = false;
         // 清除旧选项（保留第一个占位）
         while (sel.options.length > 1) {
             sel.remove(1);
@@ -441,12 +741,34 @@
             opt.value = a.name;
             // 新增: 虚拟网卡标签使用 i18n
             var typeTag = a.type === "virtual" ? " " + (I18N ? I18N.t("adapter.virtual") : "[虚拟]") : "";
+            var owner = "";
+            for (var j = 0; j < instances.length; j++) {
+                if (instances[j].id !== currentInstance &&
+                    (instances[j].adapter_name || "").toLowerCase() === a.name.toLowerCase()) {
+                    owner = instances[j].name;
+                    break;
+                }
+            }
             opt.text = a.name + " - " + a.ip + typeTag;
-            if (a.name === selected) {
-                opt.selected = true;
+            if (owner) {
+                opt.disabled = true;
+                opt.text += " (" + I18N.t("instance.occupied").replace("%s", owner) + ")";
+            }
+            if (a.name.toLowerCase() === selected.toLowerCase()) {
+                found = true;
+                selected = a.name;
             }
             sel.add(opt);
         }
+        if (selected && !found) {
+            var unavailable = document.createElement("option");
+            unavailable.value = selected;
+            unavailable.text = selected + " (" + I18N.t("instance.unavailable") + ")";
+            unavailable.disabled = true;
+            sel.add(unavailable);
+        }
+        sel.value = selected;
+        sel.setAttribute("data-selected", selected);
         // V1修复: 网卡不存在时不自动选择错误网卡，保留占位选项
         // 更新网卡详情
         updateAdapterInfo();
@@ -560,7 +882,7 @@
         var mySeq = poolReqSeq;
         var myAdapter = val;
 
-        get("/api/pool-recommend?adapter_name=" + encodeURIComponent(val), function (err, data) {
+        instanceRead("/api/pool-recommend?adapter_name=" + encodeURIComponent(val), function (err, data) {
             if (err || !data) return;
             // V15: 校验 1 - 序号不匹配说明有新请求或用户编辑发生,丢弃旧响应
             if (mySeq !== poolReqSeq) return;
@@ -575,14 +897,26 @@
             if (data.pool_end) {
                 endEl.value = data.pool_end;
             }
-        });
+        }, true);
     }
 
     // ---- 刷新服务状态 ----
 
-    function refreshStatus() {
-        get("/api/status", function (err, status) {
-            if (err || !status) return;
+    function refreshStatus(callback) {
+        if (!callback && (!instanceReady || instanceLoading || writeBusy)) return;
+        var seq = ++statusReqSeq;
+        instanceRead("/api/status", function (err, status) {
+            if (seq !== statusReqSeq) return;
+            if (err || !status) {
+                if (callback) callback(err || {message: "Invalid status response"});
+                return;
+            }
+            renderStatus(status);
+            if (callback) callback(null);
+        });
+    }
+
+    function renderStatus(status) {
             // V12: 删除不存在的 service-status 残留引用,仅保留 HTML 中实际存在的元素
             var statusDot = document.getElementById("status-dot");     // V10新增: 圆形状态图标
             var statusState = document.getElementById("status-state"); // V10新增: 运行/停止状态
@@ -610,9 +944,6 @@
                 }
                 if (statusSub) statusSub.innerHTML = I18N ? I18N.t("status.running.subtitle") : "服务运行中";
                 if (statusDot) statusDot.className = "status-dot running";
-                btnStart.disabled = true;
-                btnStop.disabled = false;
-                setConfigDisabled(true);
             } else {
                 // V11修复: status-state 必须设置 running/stopped 类,确保颜色生效
                 if (statusState) {
@@ -621,9 +952,6 @@
                 }
                 if (statusSub) statusSub.innerHTML = I18N ? I18N.t("status.stopped.subtitle") : "服务已停止";
                 if (statusDot) statusDot.className = "status-dot stopped";
-                btnStart.disabled = false;
-                btnStop.disabled = true;
-                setConfigDisabled(false);
             }
 
             if (ipEl) ipEl.innerHTML = escHtml(status.server_ip || "-");
@@ -640,7 +968,19 @@
             } else {
                 errorEl.style.display = "none";
             }
-        });
+            updateControls();
+    }
+
+    function updateControls() {
+        var locked = !instanceReady || instanceLoading || writeBusy;
+        document.getElementById("instance-select").disabled = instanceLoading || writeBusy || !currentInstance;
+        document.getElementById("btn-instances").disabled = instanceLoading || writeBusy;
+        document.getElementById("btn-start").disabled = locked || serviceRunning;
+        document.getElementById("btn-stop").disabled = locked || !serviceRunning;
+        document.getElementById("btn-resv-save").disabled = locked || serviceRunning;
+        setConfigDisabled(locked || serviceRunning);
+        var buttons = document.getElementById("resv-body").querySelectorAll("button[data-resv-action]");
+        for (var i = 0; i < buttons.length; i++) buttons[i].disabled = locked || serviceRunning;
     }
 
     // 运行时锁定配置输入
@@ -653,6 +993,7 @@
         document.getElementById("lease-time").disabled = disabled;
         document.getElementById("gateway").disabled = disabled;
         document.getElementById("dns-servers").disabled = disabled;
+        document.getElementById("btn-config-save").disabled = disabled;
         // V10新增: DNS 操作按钮与输入框同步锁定
         var btnAdd = document.getElementById("btn-dns-add");
         var btnClear = document.getElementById("btn-dns-clear");
@@ -663,112 +1004,116 @@
         if (btnResvAdd) btnResvAdd.disabled = disabled;
     }
 
-    // ---- 启动服务 ----
+    function readConfig() {
+        return {
+            adapter_name: document.getElementById("adapter-select").value,
+            pool_start: document.getElementById("pool-start").value.trim(),
+            pool_end: document.getElementById("pool-end").value.trim(),
+            lease_minutes: parseInt(document.getElementById("lease-time").value, 10),
+            gateway: document.getElementById("gateway").value.trim(),
+            dns_servers: dnsList.slice()
+        };
+    }
+
+    function formSnapshot() {
+        return JSON.stringify(readConfig());
+    }
+
+    function validateConfig(cfg, starting) {
+        if (starting && !cfg.adapter_name) { alert(I18N.t("alert.select_adapter")); return false; }
+        if (starting && !cfg.pool_start) { alert(I18N.t("alert.pool_start")); return false; }
+        if (starting && !cfg.pool_end) { alert(I18N.t("alert.pool_end")); return false; }
+        if (isNaN(cfg.lease_minutes) || cfg.lease_minutes <= 0) {
+            alert(I18N.t("alert.lease_time"));
+            return false;
+        }
+        return true;
+    }
+
+    // 写操作结束后先同步状态和映射，轮询不能解除操作锁。
+    function syncCurrent() {
+        instanceLoading = true;
+        instanceReady = false;
+        updateControls();
+        refreshStatus(function (err) {
+            if (err) { showLoadError(); return; }
+            loadReservations(function (resvErr) {
+                if (resvErr) { showLoadError(); return; }
+                instanceLoading = false;
+                instanceReady = true;
+                updateControls();
+                refreshLeases();
+                syncInstances();
+            });
+        });
+    }
+
+    function instanceWrite(method, url, data, callback) {
+        if (writeBusy || !instanceReady) return;
+        var id = currentInstance;
+        var generation = instanceGeneration;
+        writeBusy = true;
+        statusReqSeq++;
+        leaseReqSeq++;
+        instanceListSeq++;
+        poolReqSeq++;
+        updateControls();
+        ajax(method, instanceURL(url, id), data, function (err, resp) {
+            if (id !== currentInstance || generation !== instanceGeneration) return;
+            if (err && err.code === "instance_not_found") { recoverInstances(); return; }
+            callback(err, resp);
+            writeBusy = false;
+            syncCurrent();
+        });
+    }
+
+    function saveConfig() {
+        var cfg = readConfig();
+        if (!validateConfig(cfg, false)) return;
+        instanceWrite("PUT", "/api/config", cfg, function (err) {
+            if (err) { showInstanceError(err); return; }
+            savedForm = JSON.stringify(cfg);
+            alert(I18N.t("instance.saved"));
+        });
+    }
 
     window.startService = function () {
-        var adapter = document.getElementById("adapter-select").value;
-        var poolStart = document.getElementById("pool-start").value.trim();
-        var poolEnd = document.getElementById("pool-end").value.trim();
-        var leaseTime = parseInt(document.getElementById("lease-time").value, 10);
-        // V2新增: 读取网关（可选）
-        var gateway = document.getElementById("gateway").value.trim();
-        // V10重构: DNS 从可视化列表提交(保留数组提交逻辑,来源改为 dnsList)
-        var dnsServers = dnsList.slice();
-
-        // 前端校验
-        // 新增: 校验提示文案使用 i18n
-        if (!adapter) {
-            alert(I18N ? I18N.t("alert.select_adapter") : "请选择服务网卡");
-            return;
-        }
-        if (!poolStart) {
-            alert(I18N ? I18N.t("alert.pool_start") : "请输入起始 IP 地址");
-            return;
-        }
-        if (!poolEnd) {
-            alert(I18N ? I18N.t("alert.pool_end") : "请输入结束 IP 地址");
-            return;
-        }
-        if (isNaN(leaseTime) || leaseTime <= 0) {
-            alert(I18N ? I18N.t("alert.lease_time") : "租约时间必须大于 0");
-            return;
-        }
-
-        var btnStart = document.getElementById("btn-start");
-        btnStart.disabled = true;
-        // V12: 按钮含 SVG+span 结构,仅更新 span 文本避免覆盖图标
-        setBtnText(btnStart, I18N ? I18N.t("status.starting") : "启动中...");
-
-        post("/api/start", {
-            adapter_name: adapter,
-            pool_start: poolStart,
-            pool_end: poolEnd,
-            lease_minutes: leaseTime,
-            gateway: gateway,
-            dns_servers: dnsServers
-        }, function (err, resp) {
-            setBtnText(btnStart, I18N ? I18N.t("status.start_dhcp") : "启动 DHCP");
+        var cfg = readConfig();
+        if (!validateConfig(cfg, true)) return;
+        var btn = document.getElementById("btn-start");
+        setBtnText(btn, I18N.t("status.starting"));
+        instanceWrite("POST", "/api/start", cfg, function (err, resp) {
+            setBtnText(btn, I18N.t("status.start_dhcp"));
             if (err) {
-                // P0安全: CSRF 令牌失效单独提示"请刷新页面",不附加"启动失败:"前缀
-                if (handleCSRFError(err)) {
-                    btnStart.disabled = false;
-                    return;
-                }
-                // V11重构: err 为 {message, code} 对象,优先按 code 翻译,回退到中文片段翻译
-                var errMsg = (typeof err === "object" && err) ? err.message : String(err);
-                var errCode = (typeof err === "object" && err) ? err.code : "";
-                var translated = window.I18N ? I18N.teByCode(errCode, errMsg) : errMsg;
-                alert((I18N ? I18N.t("alert.start_fail") : "启动失败: ") + translated);
-                btnStart.disabled = false;
+                if (!handleCSRFError(err)) alert(I18N.t("alert.start_fail") +
+                    I18N.teByCode(err.code || "", err.message || String(err)));
+                return;
+            }
+            if (resp && resp.config_save_fail) {
+                alert(I18N.t("alert.config_save_warn") + I18N.teByCode(resp.code, resp.error));
             } else {
-                // V14: DHCP 已启动,检查配置保存是否失败(服务已启动但配置未持久化)
-                // 不当作启动失败处理(服务确实在运行),仅提示配置保存失败
-                if (resp && resp.config_save_fail) {
-                    var saveCode = resp.code || "config_save_failed";
-                    var saveMsg = resp.error || "";
-                    var saveTranslated = window.I18N ? I18N.teByCode(saveCode, saveMsg) : saveMsg;
-                    alert((I18N ? I18N.t("alert.config_save_warn") : "DHCP 已启动,但配置保存失败: ") + saveTranslated);
-                }
-                refreshStatus();
-                refreshLeases();
-                refreshLogs();
+                savedForm = JSON.stringify(cfg);
             }
         });
     };
 
-    // ---- 停止服务 ----
-
     window.stopService = function () {
-        var btnStop = document.getElementById("btn-stop");
-        btnStop.disabled = true;
-        // V12: 按钮含 SVG+span 结构,仅更新 span 文本避免覆盖图标
-        setBtnText(btnStop, I18N ? I18N.t("status.stopping") : "停止中...");
-
-        post("/api/stop", null, function (err, resp) {
-            setBtnText(btnStop, I18N ? I18N.t("status.stop") : "停止服务");
-            if (err) {
-                // P0安全: CSRF 令牌失效单独提示"请刷新页面",不附加"停止失败:"前缀
-                if (handleCSRFError(err)) {
-                    btnStop.disabled = false;
-                    return;
-                }
-                // V11重构: err 为 {message, code} 对象,优先按 code 翻译,回退到中文片段翻译
-                var errMsg = (typeof err === "object" && err) ? err.message : String(err);
-                var errCode = (typeof err === "object" && err) ? err.code : "";
-                var translated = window.I18N ? I18N.teByCode(errCode, errMsg) : errMsg;
-                alert((I18N ? I18N.t("alert.stop_fail") : "停止失败: ") + translated);
-                btnStop.disabled = false;
-            } else {
-                refreshStatus();
-            }
+        var btn = document.getElementById("btn-stop");
+        setBtnText(btn, I18N.t("status.stopping"));
+        instanceWrite("POST", "/api/stop", null, function (err) {
+            setBtnText(btn, I18N.t("status.stop"));
+            if (err && !handleCSRFError(err)) alert(I18N.t("alert.stop_fail") +
+                I18N.teByCode(err.code || "", err.message || String(err)));
         });
     };
 
     // ---- 刷新租约列表 ----
 
     function refreshLeases() {
-        get("/api/leases", function (err, data) {
-            if (err || !data) return;
+        if (!instanceReady || instanceLoading || writeBusy) return;
+        var seq = ++leaseReqSeq;
+        instanceRead("/api/leases", function (err, data) {
+            if (seq !== leaseReqSeq || err || !data) return;
             var tbody = document.getElementById("lease-body");
             var leases = data.leases || [];
             // V10新增: 标题右侧显示真实总数
@@ -814,12 +1159,20 @@
         get("/api/logs", function (err, data) {
             if (err || !data) return;
             var logs = data.logs || [];
+            rawLogs = logs.slice();
             var box = document.getElementById("log-box");
             // V11新增: 更新前记录原 scrollTop,自动滚动关闭时保留原位置
             var savedScrollTop = box ? box.scrollTop : 0;
             var text = "";
             for (var i = 0; i < logs.length; i++) {
-                text += logs[i] + "\n";
+                // 只替换时间戳后紧接的已知实例前缀。
+                text += logs[i].replace(/^(\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] )\[([^\]]+)\]/,
+                    function (prefix, stamp, id) {
+                        for (var j = 0; j < instances.length; j++) {
+                            if (instances[j].id === id) return stamp + "[" + instances[j].name + "]";
+                        }
+                        return prefix;
+                    }) + "\n";
             }
             box.innerHTML = "";
             box.appendChild(document.createTextNode(text));
@@ -836,6 +1189,14 @@
 
     // V10新增: 快捷操作 - 同时刷新状态、租约、日志
     window.refreshAll = function () {
+        if (writeBusy || instanceLoading) return;
+        if (!instanceReady) {
+            if (!currentInstance) syncInstances();
+            else if (savedForm) syncCurrent();
+            else selectInstance(currentInstance);
+            return;
+        }
+        syncInstances();
         refreshStatus();
         refreshLeases();
         refreshLogs();
@@ -936,7 +1297,7 @@
     window.exportLogs = function () {
         var box = document.getElementById("log-box");
         if (!box) return;
-        var text = box.textContent || box.innerText || "";
+        var text = rawLogs.length ? rawLogs.join("\n") + "\n" : "";
         if (!text) {
             alert(I18N ? I18N.t("logs.empty") : "暂无日志");
             return;
@@ -1088,6 +1449,9 @@
         renderAdmin();
         // V12新增: 重新渲染底部右侧模板(版本号和版权按新语言模板显示)
         renderFooterRight();
+        renderInstanceBar();
+        if (document.getElementById("instances-modal").style.display === "flex") renderInstanceList();
+        if (currentInstance && (instanceLoading || !instanceReady || writeBusy)) return;
         // V12修复: 语言切换后重新加载网卡列表以更新虚拟网卡标签和网卡详情
         // V13重构: 传 false 禁止推荐地址池,使用缓存数据保留所有表单值(网卡/IP/租约/网关/DNS/dnsList)
         // V14修复: 始终保存 adapter-select 当前值(含空字符串),递增序号使旧网卡请求回调失效
@@ -1237,17 +1601,15 @@
     // 所有写操作走 PUT 全量提交,后端做格式/重复/子网/冲突校验并返回错误码
 
     // 加载固定映射列表(GET /api/reservations)
-    function loadReservations() {
-        get("/api/reservations", function (err, data) {
-            if (err) {
-                // CSRF 错误单独提示;其他加载错误静默回退到空列表,避免初始化噪声
-                if (handleCSRFError(err)) return;
-                reservationsList = [];
-                renderReservations();
+    function loadReservations(callback) {
+        instanceRead("/api/reservations", function (err, data) {
+            if (err || !data) {
+                if (callback) callback(err || {message: "Invalid reservations response"});
                 return;
             }
-            reservationsList = (data && data.reservations) ? data.reservations : [];
+            reservationsList = data.reservations || [];
             renderReservations();
+            if (callback) callback(null);
         });
     }
 
@@ -1282,7 +1644,7 @@
             var editText = I18N ? I18N.t("resv.edit") : "编辑";
             var deleteText = I18N ? I18N.t("resv.delete") : "删除";
             // 服务运行时禁用行内操作(与 btn-resv-add 一致,后端也会拒绝)
-            var disAttr = serviceRunning ? ' disabled' : '';
+            var disAttr = serviceRunning || !instanceReady || writeBusy ? ' disabled' : '';
             var mac = r.mac || "";
             // MAC 仅含十六进制和冒号,转义后用于 data-resv-mac 属性
             var macAttr = escHtml(mac);
@@ -1411,13 +1773,10 @@
                 var errCode = (typeof err === "object" && err) ? err.code : "";
                 var translated = window.I18N ? I18N.teByCode(errCode, errMsg) : errMsg;
                 alert((I18N ? I18N.t("resv.save_fail") : "保存失败: ") + translated);
-                // 失败时重新从服务端加载,确保本地与后端一致(后端未保存)
-                loadReservations();
                 return;
             }
             // 成功: 关闭弹窗,从服务端重新加载规范化后的列表
             closeResvModal();
-            loadReservations();
         });
     }
 
@@ -1438,10 +1797,8 @@
                 var errCode = (typeof err === "object" && err) ? err.code : "";
                 var translated = window.I18N ? I18N.teByCode(errCode, errMsg) : errMsg;
                 alert((I18N ? I18N.t("resv.save_fail") : "保存失败: ") + translated);
-                loadReservations();
                 return;
             }
-            loadReservations();
         });
     }
 
@@ -1470,17 +1827,15 @@
                 var errCode = (typeof err === "object" && err) ? err.code : "";
                 var translated = window.I18N ? I18N.teByCode(errCode, errMsg) : errMsg;
                 alert((I18N ? I18N.t("resv.save_fail") : "保存失败: ") + translated);
-                loadReservations();
                 return;
             }
-            loadReservations();
         });
     }
 
     // 统一 PUT /api/reservations 提交全量列表
     // payload 为 reservations 数组,callback(err): err 为 null 表示成功
     function putReservations(payload, callback) {
-        ajax("PUT", "/api/reservations", { reservations: payload }, function (err, resp) {
+        instanceWrite("PUT", "/api/reservations", { reservations: payload }, function (err, resp) {
             if (err) {
                 callback(err);
                 return;

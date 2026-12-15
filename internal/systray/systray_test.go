@@ -76,10 +76,15 @@ type mockCallbacks struct {
 	dhcpRunning bool
 }
 
-func (m *mockCallbacks) OnOpenConsole()      { atomic.AddInt32(&m.openConsoleCount, 1) }
-func (m *mockCallbacks) OnExit()             { atomic.AddInt32(&m.exitCount, 1) }
-func (m *mockCallbacks) OnForceExit()        { atomic.AddInt32(&m.forceExitCount, 1) }
-func (m *mockCallbacks) IsDHCPRunning() bool { return m.dhcpRunning }
+func (m *mockCallbacks) OnOpenConsole() { atomic.AddInt32(&m.openConsoleCount, 1) }
+func (m *mockCallbacks) OnExit()        { atomic.AddInt32(&m.exitCount, 1) }
+func (m *mockCallbacks) OnForceExit()   { atomic.AddInt32(&m.forceExitCount, 1) }
+func (m *mockCallbacks) RunningInstanceCount() int {
+	if m.dhcpRunning {
+		return 1
+	}
+	return 0
+}
 
 // TestHandleEndSession_WParamZero 会话取消不触发退出
 func TestHandleEndSession_WParamZero(t *testing.T) {

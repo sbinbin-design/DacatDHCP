@@ -11,6 +11,25 @@
     var dict = {
         "zh-CN": {
             "_label": "中文",
+            "instance.current": "当前实例",
+            "instance.manage": "管理实例",
+            "instance.name": "实例名称",
+            "instance.add": "新增",
+            "instance.rename": "重命名",
+            "instance.delete": "删除",
+            "instance.select": "选择",
+            "instance.save": "保存",
+            "instance.running_count": "运行 %s / %s",
+            "instance.unconfigured": "未配置网卡",
+            "instance.occupied": "已占用：%s",
+            "instance.unavailable": "网卡不可用",
+            "instance.discard": "当前配置有未保存的修改，是否放弃修改？",
+            "instance.delete_confirm": "确定删除实例“%s”吗？其配置及固定映射将被删除。",
+            "instance.rename_prompt": "请输入实例“%s”的新名称：",
+            "instance.missing": "目标实例已不存在，正在重新加载实例列表。",
+            "instance.operation_fail": "操作失败：",
+            "instance.saved": "配置已保存",
+            "instance.load_fail": "实例数据加载失败，请刷新信息后重试。",
 
             // 顶部品牌与导航
             "app.title": "DacatDHCP",
@@ -195,6 +214,25 @@
         },
         "en-US": {
             "_label": "EN",
+            "instance.current": "Current instance",
+            "instance.manage": "Manage instances",
+            "instance.name": "Instance name",
+            "instance.add": "Add",
+            "instance.rename": "Rename",
+            "instance.delete": "Delete",
+            "instance.select": "Select",
+            "instance.save": "Save",
+            "instance.running_count": "Running %s / %s",
+            "instance.unconfigured": "No adapter configured",
+            "instance.occupied": "In use: %s",
+            "instance.unavailable": "Adapter unavailable",
+            "instance.discard": "Discard unsaved configuration changes?",
+            "instance.delete_confirm": "Delete instance “%s”? Its configuration and reservations will be deleted.",
+            "instance.rename_prompt": "Enter a new name for “%s”:",
+            "instance.missing": "The target instance no longer exists. Reloading instances.",
+            "instance.operation_fail": "Operation failed: ",
+            "instance.saved": "Configuration saved",
+            "instance.load_fail": "Failed to load instance data. Refresh to retry.",
 
             "app.title": "DacatDHCP",
             "app.subtitle": "Lightweight · Stable · Efficient DHCP Service Tool", // V12: subtitle updated
@@ -423,6 +461,9 @@
     // V11新增: 稳定错误码 -> 中英文翻译映射表
     // 后端返回 code 时前端按 code 翻译,避免依赖中文片段匹配
     var errCodeMap = {
+        "instance_not_found": {zh: "实例不存在", en: "Instance not found"},
+        "adapter_in_use": {zh: "网卡已分配给其他实例", en: "Adapter is assigned to another instance"},
+        "default_instance_protected": {zh: "不能删除默认实例", en: "The default instance cannot be deleted"},
         "method_not_allowed":  {zh: "方法不允许",                                       en: "Method not allowed"},
         "service_running":     {zh: "DHCP 服务已在运行",                                 en: "DHCP service is already running"},
         "service_not_running": {zh: "DHCP 服务未运行",                                   en: "DHCP service is not running"},
